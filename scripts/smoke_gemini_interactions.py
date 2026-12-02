@@ -1,7 +1,12 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["av>=12,<17", "Pillow>=10,<13", "numpy>=1.26,<3"]
+# ///
 """Manual live smoke test for the Gemini Interactions transport.
 
-Usage (PowerShell): $env:GEMINI_API_KEY = "<key>"; python scripts/smoke_gemini_interactions.py [--model gemini-3.6-flash]
+Usage (PowerShell): $env:GEMINI_API_KEY = "<key>"; uv run scripts/smoke_gemini_interactions.py [--model gemini-3.6-flash]
 
+Outside ComfyUI the backend's `folder_paths` import is satisfied by the CI stub.
 Prints PASS/FAIL per check only; the key and prompts are never printed.
 """
 from __future__ import annotations
@@ -11,7 +16,9 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.append(str(ROOT / "tests" / "ci_stubs"))  # appended: a real ComfyUI folder_paths wins
 
 from backend.models.api_provider_backend import PRESETS, ApiConnection, ApiProviderBackend  # noqa: E402
 from backend.models.contract import ModelError  # noqa: E402
