@@ -2057,7 +2057,7 @@ function renderApiProviderControl() {
   return `${header}<div class="h3ps-api-layout">
     <div class="h3ps-api-preset-list">${providerChoices}</div>
     <form class="h3ps-api-setup" data-api-provider-form>
-      <div class="h3ps-api-intro"><strong>Connect ${selectedPreset.name}</strong><p>One shared Chat Completions backend. Provider-specific fields are applied by the selected preset.</p></div>
+      <div class="h3ps-api-intro"><strong>Connect ${selectedPreset.name}</strong><p>Requests go through the provider's official Python SDK. Provider-specific fields are applied by the selected preset.</p></div>
       ${config.preset === "custom" ? `<label><span>API base URL</span><input name="base_url" type="url" value="${escapeHtml(config.base_url)}" placeholder="https://host.example/v1 or http://localhost:8000/v1" required><small>Public endpoints require HTTPS; loopback and private LAN addresses may use HTTP.</small></label>` : ""}
       <label><span>API key ${config.preset === "custom" ? "<em>optional</em>" : ""}</span><input name="api_key" type="password" value="" placeholder="Paste key for this session" autocomplete="off" spellcheck="false" ${config.preset === "custom" ? "" : "required"}><small>The key is sent once to the local H3 backend, kept only in memory, and never saved in localStorage.</small></label>
       <label><span>Model ID <em>optional before connect</em></span><input name="model_id" type="text" value="${escapeHtml(config.model_id)}" placeholder="Choose from provider list or enter an exact ID" spellcheck="false"></label>
@@ -3872,6 +3872,9 @@ function createStudio() {
     const index = Number(slider.value);
     slider.nextElementSibling.textContent = GEMINI_SAFETY_LEVELS[index]?.label ?? "";
     slider.style.setProperty("--h3ps-range", `${index / (GEMINI_SAFETY_LEVELS.length - 1) * 100}%`);
+    const panel = slider.closest("details");
+    const custom = [...panel.querySelectorAll("[data-safety-slider]")].some((item) => item.value !== "0");
+    panel.querySelector("summary").textContent = `Safety settings · ${custom ? "custom" : "provider defaults"}`;
   });
   root.querySelector("[data-provider-detail]").addEventListener("change", (event) => {
     const apiModel = event.target.closest("[data-api-model]");

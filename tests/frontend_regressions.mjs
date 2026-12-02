@@ -531,6 +531,7 @@ test("Gemini safety settings persist as validated non-default thresholds", () =>
 test("Gemini connection form renders one safety slider per category and sends validated settings", () => {
   assert.match(mainSource, /GEMINI_SAFETY_CATEGORIES\.map\([\s\S]{0,700}type="range" name="safety_\$\{id\}" min="0" max="\$\{last\}" step="1"/);
   assert.match(mainSource, /data-safety-slider/);
+  assert.match(mainSource, /panel\.querySelector\("summary"\)\.textContent = `Safety settings · \$\{custom \? "custom" : "provider defaults"\}`/);
   assert.match(mainSource, /provider_options: \{[\s\S]{0,200}safety_settings: config\.gemini_safety_settings/);
   assert.match(mainSource, /gemini_safety_settings: readGeminiSafety\(form\)/);
 });
