@@ -27,8 +27,18 @@ def _bare_model_id(model_id: str) -> str:
     return model_id.removeprefix("models/")
 
 
+def _supported_levels(model_id: str) -> tuple[str, ...] | None:
+    bare = _bare_model_id(model_id)
+    # Dated snapshots and suffixed variants ("-preview-09-2025", "-customtools")
+    # follow their base model; the longest matching base wins.
+    for base in sorted(_SUPPORTED_THINKING_LEVELS, key=len, reverse=True):
+        if bare == base or bare.startswith(base + "-"):
+            return _SUPPORTED_THINKING_LEVELS[base]
+    return None
+
+
 def thinking_level_for(model_id: str, requested: str) -> str:
-    supported = _SUPPORTED_THINKING_LEVELS.get(_bare_model_id(model_id))
+    supported = _supported_levels(model_id)
     if supported is None or requested in supported:
         return requested
     if requested not in THINKING_LEVELS:

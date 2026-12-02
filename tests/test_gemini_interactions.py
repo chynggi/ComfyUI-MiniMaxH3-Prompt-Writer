@@ -18,6 +18,12 @@ class ThinkingLevelTests(unittest.TestCase):
             ("models/gemini-2.5-flash", "minimal", "low"),
             ("gemini-3-flash-preview", "minimal", "minimal"),
             ("gemini-3.6-flash", "minimal", "minimal"),  # models missing from the docs table pass through
+            # dated snapshots and suffixed variants follow their base model; the longest base wins
+            ("gemini-2.5-flash-preview-09-2025", "minimal", "low"),
+            ("gemini-2.5-flash-lite-preview-09-2025", "minimal", "low"),
+            ("gemini-3.1-pro-preview-customtools", "minimal", "low"),
+            ("gemini-3-pro-preview-foo", "medium", "high"),
+            ("gemini-2.5-flashy", "minimal", "minimal"),  # not a variant of gemini-2.5-flash
         ]
         for model, requested, expected in cases:
             with self.subTest(model=model, requested=requested):
