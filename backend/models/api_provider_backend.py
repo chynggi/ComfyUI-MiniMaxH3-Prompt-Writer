@@ -23,6 +23,7 @@ from ..h3_pipeline import run_h3_pipeline, validate_media_capabilities
 from ..version import VERSION
 from .contract import ModelError
 from .api_sampling import sampling_parameters, validate_sampling
+from .gemini_interactions import GEMINI_API_REVISION, InteractionStream, build_payload
 
 
 CONNECT_TIMEOUT_SECONDS = 10
@@ -51,7 +52,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "gemini": {
         "name": "Gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "key_url": "https://aistudio.google.com/api-keys",
         "privacy_url": "https://ai.google.dev/gemini-api/terms",
         "pricing_url": "https://ai.google.dev/gemini-api/docs/pricing",
@@ -183,13 +184,17 @@ class _ApiChatHandler:
         **_unused: Any,
     ) -> dict[str, Any]:
         del temperature, top_p, top_k, seed, max_tokens
+        if self.connection.preset == "gemini":
+            # Gemini uses the Interactions API; limits and sampling stay provider-managed.
+            payload = build_payload(self.model_id, messages, self.connection.reasoning_effort)
+            return self.backend._request_interaction_stream(self.connection, payload)
         payload: dict[str, Any] = {
             "model": self.model_id,
             "messages": messages,
             "stream": True,
         }
         preset = self.connection.preset
-        if preset in {"openai", "gemini", "openrouter"}:
+        if preset in {"openai", "openrouter"}:
             payload["stream_options"] = {"include_usage": True}
         if preset == "openai":
             payload["store"] = False
@@ -198,13 +203,7 @@ class _ApiChatHandler:
         # Never inherit the local pipeline's sampler defaults for API requests.
         # Values are validated against the selected provider/model in preflight.
         payload.update(self.sampling)
-        if preset == "gemini":
-            # Let Gemini manage the combined hidden reasoning and visible output
-            # budget. Hard-coding per-effort token allowances would duplicate
-            # provider policy and becomes stale as models change.
-            effort = self.connection.reasoning_effort
-            payload["reasoning_effort"] = effort
-        elif thinking and preset == "openai":
+        if thinking and preset == "openai":
             payload["reasoning_effort"] = "low"
         elif thinking and preset == "openrouter":
             payload["reasoning"] = {"enabled": True, "exclude": True}
@@ -361,7 +360,11 @@ class ApiProviderBackend:
             "Content-Type": "application/json",
             "User-Agent": f"H3-Prompt-Writer/{VERSION}",
         }
-        if connection.api_key:
+        if connection.preset == "gemini":
+            headers["Api-Revision"] = GEMINI_API_REVISION
+            if connection.api_key:
+                headers["x-goog-api-key"] = connection.api_key
+        elif connection.api_key:
             headers["Authorization"] = f"Bearer {connection.api_key}"
         if _is_anthropic_endpoint(connection.base_url):
             # Model discovery uses Anthropic's native Models API, even when
@@ -733,11 +736,18 @@ class ApiProviderBackend:
             "context_limit_known": known_context is not None,
         }
 
-    def _request_chat_completion_stream(
+    def _stream_sse(
         self,
         connection: ApiConnection,
+        suffix: str,
         payload: dict[str, Any],
-    ) -> dict[str, Any]:
+        handle: Callable[[dict[str, Any]], None],
+        has_partial: Callable[[], bool],
+    ) -> tuple[bool, str | None]:
+        """POST a streaming request and feed each SSE JSON chunk to ``handle``.
+
+        Returns whether ``[DONE]`` was seen and the provider request id.
+        """
         http_connection = self._http_connection(connection.base_url, REQUEST_TIMEOUT_SECONDS)
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         limit = GEMINI_MAX_REQUEST_BYTES if connection.preset == "gemini" else DEFAULT_MAX_REQUEST_BYTES
@@ -749,16 +759,12 @@ class ApiProviderBackend:
             )
         with self._connection_lock:
             self._connection = http_connection
-        content_parts: list[str] = []
-        finish_reason: str | None = None
-        terminal_received = False
-        usage: dict[str, Any] = {}
-        usage_source = "missing"
+        done = False
         request_id: str | None = None
         try:
             http_connection.request(
                 "POST",
-                _api_path(connection.base_url, "chat/completions"),
+                _api_path(connection.base_url, suffix),
                 body=body,
                 headers=self._headers(connection, "text/event-stream"),
             )
@@ -783,44 +789,14 @@ class ApiProviderBackend:
                     continue
                 event = decoded[5:].strip()
                 if event == "[DONE]":
-                    terminal_received = True
+                    done = True
                     break
                 try:
                     chunk = json.loads(event)
                 except json.JSONDecodeError:
                     continue
-                if not isinstance(chunk, dict):
-                    continue
-                if isinstance(chunk.get("error"), dict):
-                    message = str(chunk["error"].get("message") or "The provider stream failed.")
-                    raise ModelError(
-                        "API_STREAM_INTERRUPTED",
-                        message,
-                        {"provider": connection.preset, "partial_output": bool(content_parts)},
-                    )
-                if isinstance(chunk.get("usage"), dict):
-                    usage = chunk["usage"]
-                    usage_source = "reported"
-                    cost = usage.get("cost") or usage.get("total_cost")
-                    if isinstance(cost, (int, float)):
-                        self._provider_cost_usd += float(cost)
-                provider_name = chunk.get("provider")
-                if isinstance(provider_name, str) and provider_name:
-                    self._upstream_providers.add(provider_name)
-                choices = chunk.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                choice = choices[0] if isinstance(choices[0], dict) else {}
-                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-                text = delta.get("content")
-                if isinstance(text, str):
-                    content_parts.append(text)
-                elif isinstance(text, list):
-                    for part in text:
-                        if isinstance(part, dict) and isinstance(part.get("text"), str):
-                            content_parts.append(part["text"])
-                if choice.get("finish_reason") is not None:
-                    finish_reason = str(choice["finish_reason"])
+                if isinstance(chunk, dict):
+                    handle(chunk)
         except ModelError:
             raise
         except (OSError, TimeoutError, AttributeError, ValueError, http.client.HTTPException) as error:
@@ -829,13 +805,66 @@ class ApiProviderBackend:
             raise ModelError(
                 "API_STREAM_INTERRUPTED",
                 "The connection to the API provider was interrupted.",
-                {"provider": connection.preset, "partial_output": bool(content_parts), "reason": str(error)},
+                {"provider": connection.preset, "partial_output": has_partial(), "reason": str(error)},
             ) from error
         finally:
             with self._connection_lock:
                 if self._connection is http_connection:
                     self._connection = None
             http_connection.close()
+        return done, request_id
+
+    def _record_request(self, usage_source: str, request_id: str | None) -> None:
+        self._request_count += 1
+        self._usage_sources.append(usage_source)
+        if request_id:
+            self._provider_request_ids.append(request_id)
+
+    def _request_chat_completion_stream(
+        self,
+        connection: ApiConnection,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        content_parts: list[str] = []
+        finish_reason: str | None = None
+        usage: dict[str, Any] = {}
+        usage_source = "missing"
+
+        def handle(chunk: dict[str, Any]) -> None:
+            nonlocal finish_reason, usage, usage_source
+            if isinstance(chunk.get("error"), dict):
+                message = str(chunk["error"].get("message") or "The provider stream failed.")
+                raise ModelError(
+                    "API_STREAM_INTERRUPTED",
+                    message,
+                    {"provider": connection.preset, "partial_output": bool(content_parts)},
+                )
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
+                usage_source = "reported"
+                cost = usage.get("cost") or usage.get("total_cost")
+                if isinstance(cost, (int, float)):
+                    self._provider_cost_usd += float(cost)
+            provider_name = chunk.get("provider")
+            if isinstance(provider_name, str) and provider_name:
+                self._upstream_providers.add(provider_name)
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                return
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            text = delta.get("content")
+            if isinstance(text, str):
+                content_parts.append(text)
+            elif isinstance(text, list):
+                for part in text:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        content_parts.append(part["text"])
+            if choice.get("finish_reason") is not None:
+                finish_reason = str(choice["finish_reason"])
+
+        terminal_received, request_id = self._stream_sse(
+            connection, "chat/completions", payload, handle, lambda: bool(content_parts))
         if not terminal_received and finish_reason is None:
             raise ModelError(
                 "API_STREAM_INTERRUPTED",
@@ -846,14 +875,33 @@ class ApiProviderBackend:
         if not usage:
             usage = {"prompt_tokens": 0, "completion_tokens": estimate_text_tokens(content)}
             usage_source = "estimated" if content else "missing"
-        self._request_count += 1
-        self._usage_sources.append(usage_source)
-        if request_id:
-            self._provider_request_ids.append(request_id)
+        self._record_request(usage_source, request_id)
         return {
             "choices": [{"message": {"content": content}, "finish_reason": finish_reason or "stop"}],
             "usage": usage,
         }
+
+    def _request_interaction_stream(
+        self,
+        connection: ApiConnection,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        stream = InteractionStream()
+        terminal_received, request_id = self._stream_sse(
+            connection, "interactions", payload, stream.feed, lambda: bool(stream.text))
+        if not stream.terminal and not terminal_received:
+            raise ModelError(
+                "API_STREAM_INTERRUPTED",
+                "The generation stream ended before completion.",
+                {"partial_output": bool(stream.text)},
+            )
+        result = stream.result()
+        usage_source = "reported"
+        if "usage" not in result:
+            result["usage"] = {"prompt_tokens": 0, "completion_tokens": estimate_text_tokens(stream.text)}
+            usage_source = "estimated" if stream.text else "missing"
+        self._record_request(usage_source, request_id)
+        return result
 
     def generate(
         self,

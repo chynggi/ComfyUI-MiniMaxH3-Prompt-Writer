@@ -99,6 +99,60 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
         else:
             self._json({"error": {"message": "not found"}}, 404)
 
+    @staticmethod
+    def _sse(event):
+        return f"event: {event['event_type']}\ndata: {json.dumps(event)}\n\n"
+
+    def _interactions(self, payload):
+        model = payload.get("model")
+        if model == "rate-limited":
+            self._json(
+                {"error": {"message": "quota reached", "status": "RESOURCE_EXHAUSTED"}},
+                429,
+                {"Retry-After": "7", "X-Request-ID": "rate-request"},
+            )
+            return
+        text_start = {"event_type": "step.start", "index": 0,
+                      "step": {"type": "model_output", "content": [{"type": "text", "text": "API_"}]}}
+        if model == "slow-model":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            type(self).slow_started.set()
+            try:
+                self.wfile.write(self._sse(text_start).encode("utf-8"))
+                for index in range(100):
+                    delta = {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": str(index)}}
+                    self.wfile.write(self._sse(delta).encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(0.04)
+            except OSError:
+                pass
+            return
+        if model == "incomplete":
+            body = self._sse(text_start)
+        elif model == "stream-error":
+            body = self._sse(text_start) + self._sse(
+                {"event_type": "error", "error": {"code": "internal", "message": "upstream stopped"}})
+        else:
+            status = "incomplete" if model == "truncated" else "completed"
+            events = [
+                {"event_type": "interaction.created", "interaction": {"id": "int_1", "status": "in_progress"}},
+                text_start,
+                {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "OK"}},
+                {"event_type": "step.stop", "index": 0},
+                {"event_type": "interaction.completed", "interaction": {"id": "int_1", "status": status, "usage": {
+                    "total_input_tokens": 21, "total_output_tokens": 4, "total_thought_tokens": 2, "total_tokens": 27}}},
+            ]
+            body = "".join(self._sse(event) for event in events) + "event: done\ndata: [DONE]\n\n"
+        body = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Request-ID", "chat-request")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _anthropic_headers_valid(self):
         if self.headers.get("anthropic-version") != "2023-06-01":
             self._json({"error": {"message": "anthropic-version: header is required"}}, 400)
@@ -112,6 +166,9 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length) or b"{}")
         type(self).requests.append(("POST", self.path, dict(self.headers), payload))
+        if self.path.endswith("/interactions"):
+            self._interactions(payload)
+            return
         if not self.path.endswith("/chat/completions"):
             self._json({"error": {"message": "not found"}}, 404)
             return
@@ -553,11 +610,10 @@ class ApiProviderBackendTests(unittest.TestCase):
         self.assertNotIn("temperature", payload)
         self.assertNotIn("top_p", payload)
 
-    def test_gemini_adapter_reserves_reasoning_budget_and_omits_sampling(self):
-        connection = self._connection(preset="gemini")
-        handler = _ApiChatHandler(self.backend, connection, "gemini-3.6-flash")
-        handler(
-            messages=[{"role": "user", "content": "brief"}],
+    def _gemini_call(self, model="gemini-3.6-flash", messages=None, **connection_kwargs):
+        handler = _ApiChatHandler(self.backend, self._connection(preset="gemini", **connection_kwargs), model)
+        return handler(
+            messages=messages or [{"role": "user", "content": "brief"}],
             temperature=1.0,
             top_p=0.95,
             top_k=64,
@@ -565,25 +621,90 @@ class ApiProviderBackendTests(unittest.TestCase):
             seed=None,
             thinking=False,
         )
-        payload = _FakeApiHandler.requests[-1][3]
-        self.assertEqual(payload["reasoning_effort"], "minimal")
-        self.assertNotIn("max_tokens", payload)
-        self.assertNotIn("temperature", payload)
-        self.assertNotIn("top_p", payload)
 
-        connection.reasoning_effort = "medium"
-        handler(
-            messages=[{"role": "user", "content": "brief"}],
-            temperature=1.0,
-            top_p=0.95,
-            top_k=64,
-            max_tokens=1536,
-            seed=None,
-            thinking=False,
-        )
+    def test_gemini_adapter_sends_thinking_level_and_omits_sampling(self):
+        self._gemini_call()
         payload = _FakeApiHandler.requests[-1][3]
-        self.assertEqual(payload["reasoning_effort"], "medium")
-        self.assertNotIn("max_tokens", payload)
+        self.assertEqual(payload["generation_config"]["thinking_level"], "minimal")
+        for absent in ("max_tokens", "temperature", "top_p", "top_k"):
+            self.assertNotIn(absent, payload)
+        self.assertNotIn("max_output_tokens", payload["generation_config"])
+
+        self._gemini_call(reasoning_effort="medium")
+        payload = _FakeApiHandler.requests[-1][3]
+        self.assertEqual(payload["generation_config"]["thinking_level"], "medium")
+
+    def test_gemini_posts_interactions_with_key_header_revision_and_store_false(self):
+        result = self._gemini_call(
+            messages=[{"role": "system", "content": "guide"}, {"role": "user", "content": "brief"}],
+            reasoning_effort="medium",
+        )
+        _method, path, headers, payload = _FakeApiHandler.requests[-1]
+        self.assertEqual(path, "/v1/interactions")
+        self.assertEqual(headers["x-goog-api-key"], "secret-test-key")
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(headers["Api-Revision"], "2026-05-20")
+        self.assertIs(payload["store"], False)
+        self.assertIs(payload["stream"], True)
+        self.assertEqual(payload["system_instruction"], "guide")
+        for absent in ("messages", "reasoning_effort", "stream_options"):
+            self.assertNotIn(absent, payload)
+        self.assertEqual(result["choices"][0]["message"]["content"], "API_OK")
+        self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(result["usage"], {"prompt_tokens": 21, "completion_tokens": 6})
+        self.assertEqual(self.backend._usage_sources, ["reported"])
+        self.assertEqual(self.backend._provider_request_ids, ["chat-request"])
+        self.assertNotIn("secret-test-key", json.dumps(payload))
+
+    def test_gemini_truncated_output_reports_length(self):
+        result = self._gemini_call(model="truncated")
+        self.assertEqual(result["choices"][0]["finish_reason"], "length")
+
+    def test_gemini_stream_without_completion_is_rejected(self):
+        with self.assertRaises(ModelError) as caught:
+            self.backend._request_interaction_stream(self._connection(preset="gemini"), {"model": "incomplete"})
+        self.assertEqual(caught.exception.code, "API_STREAM_INTERRUPTED")
+        self.assertTrue(caught.exception.details["partial_output"])
+
+    def test_gemini_in_stream_error_is_normalized_and_not_retried(self):
+        with self.assertRaises(ModelError) as caught:
+            self._gemini_call(model="stream-error")
+        self.assertEqual(caught.exception.code, "API_STREAM_INTERRUPTED")
+        self.assertTrue(caught.exception.details["partial_output"])
+        self.assertEqual(len([r for r in _FakeApiHandler.requests if r[0] == "POST"]), 1)
+
+    def test_gemini_http_errors_do_not_echo_request_content(self):
+        with self.assertRaises(ModelError) as caught:
+            self._gemini_call(model="rate-limited", messages=[{"role": "user", "content": "private prompt"}])
+        self.assertEqual(caught.exception.code, "API_RATE_LIMITED")
+        self.assertNotIn("private prompt", json.dumps(caught.exception.details))
+        self.assertNotIn("secret-test-key", json.dumps(caught.exception.details))
+
+    def test_gemini_cancel_closes_the_active_stream(self):
+        result = {}
+
+        def run_request():
+            try:
+                self._gemini_call(model="slow-model")
+            except Exception as error:
+                result["error"] = error
+
+        self.backend.prepare_request()
+        thread = threading.Thread(target=run_request)
+        thread.start()
+        self.assertTrue(_FakeApiHandler.slow_started.wait(timeout=2))
+        self.backend.cancel()
+        thread.join(timeout=3)
+
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(result.get("error"), ModelError)
+        self.assertEqual(result["error"].code, "GENERATION_CANCELLED")
+
+    def test_gemini_preset_uses_the_v1beta_base_url(self):
+        self.assertEqual(
+            normalize_api_base_url("gemini"),
+            "https://generativelanguage.googleapis.com/v1beta",
+        )
 
     def test_provider_errors_are_normalized_without_echoing_request_content(self):
         connection = self._connection(preset="openrouter")
