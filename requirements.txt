@@ -1,1 +1,4 @@
-# No additional base runtime. GGUF support is installed from requirements-gguf.txt.
+# Provider SDKs used by the API presets (OpenAI/OpenRouter/Custom and Gemini).
+openai>=1.40,<4
+google-genai>=2.3.0,<4
+# GGUF support is installed separately from requirements-gguf.txt.

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import http.client
 import ipaddress
 import json
 import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ..context import (
@@ -22,6 +21,7 @@ from ..context import (
 from ..h3_pipeline import run_h3_pipeline, validate_media_capabilities
 from ..version import VERSION
 from .contract import ModelError
+from .api_clients import build_gemini_client, build_openai_client
 from .api_sampling import sampling_parameters, validate_sampling
 from .gemini_interactions import GEMINI_API_REVISION, InteractionStream, build_payload, normalize_safety_settings
 
@@ -32,7 +32,6 @@ DEFAULT_CONTEXT_TOKENS = 32_768
 DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024
 GEMINI_MAX_REQUEST_BYTES = 20 * 1024 * 1024
 MAX_API_CONNECTIONS = 32
-MAX_GEMINI_MODEL_PAGES = 10
 GEMINI_REASONING_EFFORTS = {"minimal", "low", "medium", "high"}
 PRIVATE_LAN_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8",
@@ -220,7 +219,7 @@ class ApiProviderBackend:
     def __init__(self) -> None:
         self.cancel_event = threading.Event()
         self.lock = threading.RLock()
-        self._connection: http.client.HTTPConnection | None = None
+        self._active_stream: Any | None = None
         self._connection_lock = threading.Lock()
         self._connections: dict[str, ApiConnection] = {}
         self._connections_lock = threading.RLock()
@@ -256,11 +255,11 @@ class ApiProviderBackend:
     def cancel(self) -> bool:
         self.cancel_event.set()
         with self._connection_lock:
-            connection = self._connection
-        if connection is not None:
+            stream = self._active_stream
+        if stream is not None:
             try:
-                connection.close()
-            except OSError:
+                stream.close()
+            except Exception:
                 pass
         return True
 
@@ -349,71 +348,37 @@ class ApiProviderBackend:
             return ModelError("API_CONTEXT_EXCEEDED", remote_message or "The request exceeds the model context window.", details)
         return ModelError("API_INVALID_REQUEST", remote_message or f"The provider returned HTTP {status}.", details)
 
-    @staticmethod
-    def _http_connection(base_url: str, timeout: int) -> http.client.HTTPConnection:
-        parsed = urlsplit(base_url)
-        if parsed.scheme == "https":
-            return http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
-        return http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
+    def _openai_client(self, connection: ApiConnection, timeout: float) -> Any:
+        extra = {"anthropic-version": "2023-06-01"} if _is_anthropic_endpoint(connection.base_url) else None
+        return build_openai_client(
+            connection.base_url, connection.api_key,
+            user_agent=f"H3-Prompt-Writer/{VERSION}", timeout=timeout, extra_headers=extra,
+        )
 
-    @staticmethod
-    def _headers(connection: ApiConnection, accept: str) -> dict[str, str]:
-        headers = {
-            "Accept": accept,
-            "Content-Type": "application/json",
-            "User-Agent": f"H3-Prompt-Writer/{VERSION}",
-        }
-        if connection.preset == "gemini":
-            headers["Api-Revision"] = GEMINI_API_REVISION
-            if connection.api_key:
-                headers["x-goog-api-key"] = connection.api_key
-        elif connection.api_key:
-            headers["Authorization"] = f"Bearer {connection.api_key}"
-        if _is_anthropic_endpoint(connection.base_url):
-            # Model discovery uses Anthropic's native Models API, even when
-            # generation uses its OpenAI-compatible Chat Completions route.
-            headers["anthropic-version"] = "2023-06-01"
-        return headers
+    def _gemini_client(self, connection: ApiConnection, timeout: float) -> Any:
+        return build_gemini_client(
+            connection.base_url, connection.api_key,
+            user_agent=f"H3-Prompt-Writer/{VERSION}", api_revision=GEMINI_API_REVISION, timeout=timeout,
+        )
 
-    def _request_json(
-        self,
-        connection: ApiConnection,
-        method: str,
-        path: str,
-        *,
-        timeout: int = CONNECT_TIMEOUT_SECONDS,
-    ) -> tuple[dict[str, Any], dict[str, str]]:
-        http_connection = self._http_connection(connection.base_url, timeout)
-        try:
-            http_connection.request(method, path, headers=self._headers(connection, "application/json"))
-            response = http_connection.getresponse()
-            raw = response.read()
-        except (OSError, TimeoutError, AttributeError, ValueError, http.client.HTTPException) as error:
-            raise ModelError(
+    def _sdk_error(self, preset: str, error: Exception, *, partial: bool | None = None) -> ModelError:
+        """Normalize an SDK exception; ``partial`` is set while a stream was in flight."""
+        status = getattr(error, "status_code", None)
+        if isinstance(status, int):
+            raw_headers = getattr(getattr(error, "response", None), "headers", None)
+            headers = {str(key).lower(): value for key, value in raw_headers.items()} if raw_headers else {}
+            return self._http_error(preset, status, getattr(error, "body", None), headers)
+        if partial is None:
+            return ModelError(
                 "API_PROVIDER_UNAVAILABLE",
                 "H3 Prompt Writer could not reach the API provider.",
-                {"provider": connection.preset, "reason": str(error)},
-            ) from error
-        finally:
-            http_connection.close()
-        headers = {key.lower(): value for key, value in response.getheaders()}
-        data: Any = {}
-        try:
-            if raw:
-                data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            if not 200 <= response.status < 300:
-                raise self._http_error(connection.preset, response.status, {}, headers) from error
-            raise ModelError(
-                "API_RESPONSE_INVALID",
-                "The API provider returned invalid JSON.",
-                {"provider": connection.preset, "status": response.status},
-            ) from error
-        if not 200 <= response.status < 300:
-            raise self._http_error(connection.preset, response.status, data, headers)
-        if not isinstance(data, dict):
-            raise ModelError("API_RESPONSE_INVALID", "The API provider returned an unexpected response.")
-        return data, headers
+                {"provider": preset, "reason": str(error)},
+            )
+        return ModelError(
+            "API_STREAM_INTERRUPTED",
+            "The connection to the API provider was interrupted.",
+            {"provider": preset, "partial_output": partial, "reason": str(error)},
+        )
 
     @staticmethod
     def _context_limit(entry: dict[str, Any]) -> int | None:
@@ -510,9 +475,15 @@ class ApiProviderBackend:
         hostname = urlsplit(connection.base_url).hostname or ""
         if connection.preset != "custom" or not (_is_loopback(hostname) or _is_private_lan(hostname)):
             return {}
+        parsed = urlsplit(connection.base_url)
+        client = self._openai_client(connection, CONNECT_TIMEOUT_SECONDS)
         try:
-            data, _headers = self._request_json(connection, "GET", "/api/v1/models")
-        except ModelError:
+            data = client.get(f"{parsed.scheme}://{parsed.netloc}/api/v1/models", cast_to=object)
+        except Exception:
+            return {}
+        finally:
+            client.close()
+        if not isinstance(data, dict):
             return {}
         entries = data.get("models")
         if not isinstance(entries, list):
@@ -556,25 +527,24 @@ class ApiProviderBackend:
         return enriched
 
     def _fetch_gemini_models(self, connection: ApiConnection) -> list[dict[str, Any]]:
-        entries: list[dict[str, Any]] = []
-        page_token = ""
-        for _page in range(MAX_GEMINI_MODEL_PAGES):
-            query = "pageSize=1000" + (f"&pageToken={quote(page_token)}" if page_token else "")
-            data, _headers = self._request_json(connection, "GET", f"{_api_path(connection.base_url, 'models')}?{query}")
-            page = data.get("models")
-            if not isinstance(page, list):
-                raise ModelError("API_RESPONSE_INVALID", "The provider model list has an unexpected shape.")
-            for entry in page:
-                if not isinstance(entry, dict) or "generateContent" not in (entry.get("supportedGenerationMethods") or []):
-                    continue
-                entries.append({
-                    "id": str(entry.get("name") or "").removeprefix("models/"),
-                    "input_token_limit": entry.get("inputTokenLimit"),
-                    "output_token_limit": entry.get("outputTokenLimit"),
-                })
-            page_token = str(data.get("nextPageToken") or "")
-            if not page_token:
-                break
+        try:
+            client = self._gemini_client(connection, CONNECT_TIMEOUT_SECONDS)
+            try:
+                entries = [
+                    {
+                        "id": (model.name or "").removeprefix("models/"),
+                        "input_token_limit": model.input_token_limit,
+                        "output_token_limit": model.output_token_limit,
+                    }
+                    for model in client.models.list(config={"page_size": 1000})
+                    if "generateContent" in (model.supported_actions or [])
+                ]
+            finally:
+                client.close()
+        except ModelError:
+            raise
+        except Exception as error:
+            raise self._sdk_error(connection.preset, error) from error
         connection.connection_verified = True
         models: list[dict[str, Any]] = []
         for entry in entries:
@@ -587,21 +557,22 @@ class ApiProviderBackend:
     def _fetch_models(self, connection: ApiConnection, *, allow_missing: bool = False) -> list[dict[str, Any]]:
         if connection.preset == "gemini":
             return self._fetch_gemini_models(connection)
+        client = self._openai_client(connection, CONNECT_TIMEOUT_SECONDS)
         try:
-            data, _headers = self._request_json(connection, "GET", _api_path(connection.base_url, "models"))
-        except ModelError as error:
-            if allow_missing and error.code == "API_MODEL_NOT_FOUND":
-                return []
+            entries = [model.model_dump(exclude_none=True) for model in client.models.list()]
+        except ModelError:
             raise
-        entries = data.get("data") or data.get("models")
-        if not isinstance(entries, list):
-            raise ModelError("API_RESPONSE_INVALID", "The provider model list has an unexpected shape.")
+        except Exception as error:
+            translated = self._sdk_error(connection.preset, error)
+            if allow_missing and translated.code == "API_MODEL_NOT_FOUND":
+                return []
+            raise translated from error
+        finally:
+            client.close()
         connection.connection_verified = True
         local_metadata = self._local_custom_model_metadata(connection)
         models: list[dict[str, Any]] = []
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
             model_id = str(entry.get("id") or entry.get("name") or "").strip()
             entry = self._enrich_local_custom_model(entry, local_metadata.get(model_id))
             if entry is None:
@@ -773,19 +744,8 @@ class ApiProviderBackend:
             "context_limit_known": known_context is not None,
         }
 
-    def _stream_sse(
-        self,
-        connection: ApiConnection,
-        suffix: str,
-        payload: dict[str, Any],
-        handle: Callable[[dict[str, Any]], None],
-        has_partial: Callable[[], bool],
-    ) -> tuple[bool, str | None]:
-        """POST a streaming request and feed each SSE JSON chunk to ``handle``.
-
-        Returns whether ``[DONE]`` was seen and the provider request id.
-        """
-        http_connection = self._http_connection(connection.base_url, REQUEST_TIMEOUT_SECONDS)
+    @staticmethod
+    def _check_request_size(connection: ApiConnection, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         limit = GEMINI_MAX_REQUEST_BYTES if connection.preset == "gemini" else DEFAULT_MAX_REQUEST_BYTES
         if len(body) > limit:
@@ -794,62 +754,47 @@ class ApiProviderBackend:
                 "The prepared prompt and images exceed this provider request limit.",
                 {"provider": connection.preset, "request_bytes": len(body), "limit_bytes": limit},
             )
-        with self._connection_lock:
-            self._connection = http_connection
-        done = False
+
+    def _consume_stream(
+        self,
+        connection: ApiConnection,
+        client: Any,
+        open_stream: Callable[[], Any],
+        handle: Callable[[dict[str, Any]], None],
+        has_partial: Callable[[], bool],
+    ) -> str | None:
+        """Open an SDK stream, feed each event (as a dict) to ``handle``, return the request id."""
+        stream = None
         request_id: str | None = None
         try:
-            http_connection.request(
-                "POST",
-                _api_path(connection.base_url, suffix),
-                body=body,
-                headers=self._headers(connection, "text/event-stream"),
-            )
-            response = http_connection.getresponse()
-            response_headers = {key.lower(): value for key, value in response.getheaders()}
-            request_id = response_headers.get("x-request-id") or response_headers.get("x-openrouter-request-id")
-            if not 200 <= response.status < 300:
-                raw = response.read()
-                try:
-                    data = json.loads(raw.decode("utf-8")) if raw else {}
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    data = {}
-                raise self._http_error(connection.preset, response.status, data, response_headers)
-            while True:
+            if self.cancel_event.is_set():
+                raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
+            stream = open_stream()
+            with self._connection_lock:
+                self._active_stream = stream
+            response_headers = getattr(getattr(stream, "response", None), "headers", None)
+            if response_headers is not None:
+                request_id = response_headers.get("x-request-id") or response_headers.get("x-openrouter-request-id")
+            for event in stream:
                 if self.cancel_event.is_set():
                     raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.")
-                line = response.readline()
-                if not line:
-                    break
-                decoded = line.decode("utf-8", errors="replace").strip()
-                if not decoded or decoded.startswith(":") or not decoded.startswith("data:"):
-                    continue
-                event = decoded[5:].strip()
-                if event == "[DONE]":
-                    done = True
-                    break
-                try:
-                    chunk = json.loads(event)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(chunk, dict):
-                    handle(chunk)
+                handle(event.model_dump(mode="json", exclude_none=True))
         except ModelError:
             raise
-        except (OSError, TimeoutError, AttributeError, ValueError, http.client.HTTPException) as error:
+        except Exception as error:
             if self.cancel_event.is_set():
                 raise ModelError("GENERATION_CANCELLED", "Generation was cancelled.") from error
-            raise ModelError(
-                "API_STREAM_INTERRUPTED",
-                "The connection to the API provider was interrupted.",
-                {"provider": connection.preset, "partial_output": has_partial(), "reason": str(error)},
-            ) from error
+            raise self._sdk_error(connection.preset, error, partial=has_partial()) from error
         finally:
             with self._connection_lock:
-                if self._connection is http_connection:
-                    self._connection = None
-            http_connection.close()
-        return done, request_id
+                self._active_stream = None
+            for closable in (stream, client):
+                try:
+                    if closable is not None:
+                        closable.close()
+                except Exception:
+                    pass
+        return request_id
 
     def _record_request(self, usage_source: str, request_id: str | None) -> None:
         self._request_count += 1
@@ -900,9 +845,18 @@ class ApiProviderBackend:
             if choice.get("finish_reason") is not None:
                 finish_reason = str(choice["finish_reason"])
 
-        terminal_received, request_id = self._stream_sse(
-            connection, "chat/completions", payload, handle, lambda: bool(content_parts))
-        if not terminal_received and finish_reason is None:
+        self._check_request_size(connection, payload)
+        client = self._openai_client(connection, REQUEST_TIMEOUT_SECONDS)
+        extra_body = {key: value for key, value in payload.items() if key not in {"model", "messages", "stream"}}
+        request_id = self._consume_stream(
+            connection,
+            client,
+            lambda: client.chat.completions.create(
+                model=payload["model"], messages=payload.get("messages", []), stream=True, extra_body=extra_body),
+            handle,
+            lambda: bool(content_parts),
+        )
+        if finish_reason is None:
             raise ModelError(
                 "API_STREAM_INTERRUPTED",
                 "The generation stream ended before completion.",
@@ -914,7 +868,7 @@ class ApiProviderBackend:
             usage_source = "estimated" if content else "missing"
         self._record_request(usage_source, request_id)
         return {
-            "choices": [{"message": {"content": content}, "finish_reason": finish_reason or "stop"}],
+            "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
             "usage": usage,
         }
 
@@ -924,9 +878,16 @@ class ApiProviderBackend:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         stream = InteractionStream()
-        terminal_received, request_id = self._stream_sse(
-            connection, "interactions", payload, stream.feed, lambda: bool(stream.text))
-        if not stream.terminal and not terminal_received:
+        self._check_request_size(connection, payload)
+        client = self._gemini_client(connection, REQUEST_TIMEOUT_SECONDS)
+        request_id = self._consume_stream(
+            connection,
+            client,
+            lambda: client.interactions.create(**payload, timeout=REQUEST_TIMEOUT_SECONDS),
+            stream.feed,
+            lambda: bool(stream.text),
+        )
+        if not stream.terminal:
             raise ModelError(
                 "API_STREAM_INTERRUPTED",
                 "The generation stream ended before completion.",

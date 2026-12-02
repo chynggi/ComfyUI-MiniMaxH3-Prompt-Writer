@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["av>=12,<17", "Pillow>=10,<13", "numpy>=1.26,<3"]
+# dependencies = ["av>=12,<17", "Pillow>=10,<13", "numpy>=1.26,<3", "openai>=1.40,<4", "google-genai>=2.3.0,<4"]
 # ///
 """Manual live smoke test for the Gemini Interactions transport.
 

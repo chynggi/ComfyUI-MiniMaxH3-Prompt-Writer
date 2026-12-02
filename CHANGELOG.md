@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Switched the Gemini preset to Google's Interactions API with server-side storage disabled and the native model list.
+- Added Gemini safety settings: one slider per adjustable filter category, saved with the connection.
+- API providers now use the official `openai` and `google-genai` Python SDKs instead of hand-built HTTP requests; run `pip install -r requirements.txt` to install them.
 
 ## 0.4.9 - 2026-11-28
 

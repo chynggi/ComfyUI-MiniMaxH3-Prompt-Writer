@@ -25,7 +25,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 rem Check existing environments too, including upgrades and interrupted setup.
-".venv\Scripts\python.exe" -c "import aiohttp, av, PIL, numpy" >nul 2>nul
+".venv\Scripts\python.exe" -c "import aiohttp, av, PIL, numpy, openai; from google import genai" >nul 2>nul
 if errorlevel 1 (
   echo Installing required dependencies...
   where uv >nul 2>nul

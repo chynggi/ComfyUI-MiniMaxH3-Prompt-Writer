@@ -3,7 +3,7 @@ import json
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from backend.models.api_provider_backend import (
@@ -12,7 +12,24 @@ from backend.models.api_provider_backend import (
     _ApiChatHandler,
     normalize_api_base_url,
 )
+from backend.models.api_clients import build_openai_client
 from backend.models.contract import ModelError
+
+
+class _Headers(dict):
+    """Request headers with case-insensitive lookup (the SDKs differ in header-name case)."""
+
+    def __init__(self, items):
+        super().__init__({key.lower(): value for key, value in items})
+
+    def __getitem__(self, key):
+        return super().__getitem__(key.lower())
+
+    def __contains__(self, key):
+        return super().__contains__(key.lower())
+
+    def get(self, key, default=None):
+        return super().get(key.lower(), default)
 
 
 class _FakeApiHandler(BaseHTTPRequestHandler):
@@ -49,7 +66,7 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        type(self).requests.append(("GET", self.path, dict(self.headers), None))
+        type(self).requests.append(("GET", self.path, _Headers(self.headers.items()), None))
         if self.path.startswith("/gemini/v1/models"):
             if "pageToken=p2" in self.path:
                 self._json({"models": [{
@@ -179,7 +196,7 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length) or b"{}")
-        type(self).requests.append(("POST", self.path, dict(self.headers), payload))
+        type(self).requests.append(("POST", self.path, _Headers(self.headers.items()), payload))
         if self.path.endswith("/interactions"):
             self._interactions(payload)
             return
@@ -262,6 +279,12 @@ class ApiProviderBackendTests(unittest.TestCase):
     def setUp(self):
         _FakeApiHandler.reset()
         self.backend = ApiProviderBackend()
+
+    def _redirect_to_fake(self):
+        """Send SDK traffic for a public hostname to the local fake server, keeping the client's headers."""
+        def redirected(_base_url, api_key, **kwargs):
+            return build_openai_client(self.base_url, api_key, **kwargs)
+        return patch("backend.models.api_provider_backend.build_openai_client", side_effect=redirected)
 
     def _connection(self, preset="custom", key="secret-test-key", **kwargs):
         return ApiConnection(
@@ -407,9 +430,7 @@ class ApiProviderBackendTests(unittest.TestCase):
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
             ]},
         ]
-        with patch.object(self.backend, "_http_connection", side_effect=lambda _url, timeout: http.client.HTTPConnection(
-            "127.0.0.1", self.server.server_address[1], timeout=timeout,
-        )):
+        with self._redirect_to_fake():
             result = self.backend.probe({
                 "preset": "custom",
                 "base_url": "https://API.ANTHROPIC.COM:443/v1/",
@@ -438,9 +459,7 @@ class ApiProviderBackendTests(unittest.TestCase):
             with self.subTest(base_url=base_url):
                 connection = self._connection()
                 connection.base_url = base_url
-                with patch.object(self.backend, "_http_connection", side_effect=lambda _url, timeout: http.client.HTTPConnection(
-                    "127.0.0.1", self.server.server_address[1], timeout=timeout,
-                )):
+                with self._redirect_to_fake():
                     _ApiChatHandler(self.backend, connection, "vision-reasoning-model", {"temperature": 0.8, "top_p": 0.95})(
                         messages=[], temperature=0.8, top_p=0.95, top_k=64,
                         max_tokens=1536, seed=None, thinking=False,
@@ -475,9 +494,11 @@ class ApiProviderBackendTests(unittest.TestCase):
         connection.base_url = normalize_api_base_url("custom", "http://192.168.178.20:1234/v1")
         response = {"models": [{"type": "llm", "key": "lan-model", "max_context_length": 262144,
                                  "capabilities": {"vision": True}}]}
-        with patch.object(self.backend, "_request_json", return_value=(response, {})) as request:
+        client = MagicMock()
+        client.get.return_value = response
+        with patch.object(self.backend, "_openai_client", return_value=client):
             metadata = self.backend._local_custom_model_metadata(connection)
-        request.assert_called_once_with(connection, "GET", "/api/v1/models")
+        client.get.assert_called_once_with("http://192.168.178.20:1234/api/v1/models", cast_to=object)
         self.assertEqual(connection.compatibility_profile, "lm_studio")
         self.assertIn("lan-model", metadata)
         self.assertEqual(metadata["lan-model"]["max_context_length"], 262144)

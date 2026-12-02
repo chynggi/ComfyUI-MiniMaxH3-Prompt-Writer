@@ -1,6 +1,6 @@
 # API providers
 
-API providers use an OpenAI-compatible Chat Completions backend for OpenAI, OpenRouter, and Custom endpoints, and Google's Interactions API for Gemini.
+API providers use an OpenAI-compatible Chat Completions backend for OpenAI, OpenRouter, and Custom endpoints, and Google's Interactions API for Gemini. Requests use the official `openai` and `google-genai` Python SDKs, which `requirements.txt` installs; Writer disables their automatic retries, so rate limits and outages are reported as they happen.
 
 ![API provider settings](assets/v0.3/api-providers.png)
 
@@ -35,6 +35,17 @@ Gemini supports these Writer levels:
 - High
 
 Gemini manages its reasoning and output budget. If the selected model does not support a level, Writer sends the nearest supported level. Higher levels can consume more tokens and take longer. The general Thinking switch on Generate is hidden for API providers so it does not conflict with the provider-specific setting.
+
+## Gemini Safety settings
+
+Open **Safety settings** in the Gemini connection form to adjust the filter for each adjustable category: Harassment, Hate speech, Sexually explicit, Dangerous content, and Jailbreak. Each slider has the same four steps as Google AI Studio:
+
+- Off
+- Block few (`block_only_high`)
+- Block some (`block_medium_and_above`)
+- Block most (`block_low_and_above`)
+
+Off is Gemini's default for 2.5 and later models, so Writer sends only the categories you move away from Off. Google's built-in protections against core harms cannot be adjusted. A blocked request fails with the provider's error instead of a prompt. Less restrictive settings may be subject to review under Google's terms; see [Gemini safety settings](https://ai.google.dev/gemini-api/docs/safety-settings). Settings apply when you connect, so reconnect after changing them.
 
 ## Custom and LM Studio
 
