@@ -7,7 +7,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from ..context import (
@@ -32,6 +32,7 @@ DEFAULT_CONTEXT_TOKENS = 32_768
 DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024
 GEMINI_MAX_REQUEST_BYTES = 20 * 1024 * 1024
 MAX_API_CONNECTIONS = 32
+MAX_GEMINI_MODEL_PAGES = 10
 GEMINI_REASONING_EFFORTS = {"minimal", "low", "medium", "high"}
 PRIVATE_LAN_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8",
@@ -552,7 +553,38 @@ class ApiProviderBackend:
                 enriched["context_length"] = maximum
         return enriched
 
+    def _fetch_gemini_models(self, connection: ApiConnection) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        page_token = ""
+        for _page in range(MAX_GEMINI_MODEL_PAGES):
+            query = "pageSize=1000" + (f"&pageToken={quote(page_token)}" if page_token else "")
+            data, _headers = self._request_json(connection, "GET", f"{_api_path(connection.base_url, 'models')}?{query}")
+            page = data.get("models")
+            if not isinstance(page, list):
+                raise ModelError("API_RESPONSE_INVALID", "The provider model list has an unexpected shape.")
+            for entry in page:
+                if not isinstance(entry, dict) or "generateContent" not in (entry.get("supportedGenerationMethods") or []):
+                    continue
+                entries.append({
+                    "id": str(entry.get("name") or "").removeprefix("models/"),
+                    "input_token_limit": entry.get("inputTokenLimit"),
+                    "output_token_limit": entry.get("outputTokenLimit"),
+                })
+            page_token = str(data.get("nextPageToken") or "")
+            if not page_token:
+                break
+        connection.connection_verified = True
+        models: list[dict[str, Any]] = []
+        for entry in entries:
+            try:
+                models.append(self._model_info(connection, entry))
+            except ModelError:
+                continue
+        return models
+
     def _fetch_models(self, connection: ApiConnection, *, allow_missing: bool = False) -> list[dict[str, Any]]:
+        if connection.preset == "gemini":
+            return self._fetch_gemini_models(connection)
         try:
             data, _headers = self._request_json(connection, "GET", _api_path(connection.base_url, "models"))
         except ModelError as error:

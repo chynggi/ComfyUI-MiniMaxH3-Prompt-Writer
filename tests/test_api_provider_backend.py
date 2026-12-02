@@ -50,7 +50,21 @@ class _FakeApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         type(self).requests.append(("GET", self.path, dict(self.headers), None))
-        if self.path == "/v1/models":
+        if self.path.startswith("/gemini/v1/models"):
+            if "pageToken=p2" in self.path:
+                self._json({"models": [{
+                    "name": "models/gemini-2.5-pro", "inputTokenLimit": 1048576, "outputTokenLimit": 65536,
+                    "supportedGenerationMethods": ["generateContent"], "thinking": True,
+                }]})
+            else:
+                self._json({"models": [
+                    {"name": "models/gemini-3.6-flash", "inputTokenLimit": 1048576, "outputTokenLimit": 65536,
+                     "supportedGenerationMethods": ["generateContent", "countTokens"], "thinking": True,
+                     "temperature": 1.0, "topP": 0.95, "topK": 64},
+                    {"name": "models/embedding-001", "inputTokenLimit": 2048,
+                     "supportedGenerationMethods": ["embedContent"]},
+                ], "nextPageToken": "p2"})
+        elif self.path == "/v1/models":
             if type(self).anthropic_endpoint:
                 if not self._anthropic_headers_valid():
                     return
@@ -699,6 +713,22 @@ class ApiProviderBackendTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertIsInstance(result.get("error"), ModelError)
         self.assertEqual(result["error"].code, "GENERATION_CANCELLED")
+
+    def test_gemini_model_list_uses_native_endpoint_with_pagination(self):
+        connection = self._connection(preset="gemini")
+        connection.base_url = self.base_url.replace("/v1", "/gemini/v1")
+        models = self.backend._fetch_models(connection)
+        self.assertEqual([model["remote_model"] for model in models], ["gemini-3.6-flash", "gemini-2.5-pro"])
+        self.assertEqual(models[0]["model_context_limit"], 1048576)
+        self.assertEqual(models[0]["max_output_tokens"], 65536)
+        self.assertEqual(models[0]["sampling_parameters"], [])
+        self.assertTrue(connection.connection_verified)
+        gets = [request for request in _FakeApiHandler.requests if request[0] == "GET"]
+        self.assertEqual(len(gets), 2)
+        self.assertIn("pageSize=1000", gets[0][1])
+        self.assertIn("pageToken=p2", gets[1][1])
+        self.assertEqual(gets[0][2]["x-goog-api-key"], "secret-test-key")
+        self.assertNotIn("Authorization", gets[0][2])
 
     def test_gemini_preset_uses_the_v1beta_base_url(self):
         self.assertEqual(
