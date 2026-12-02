@@ -163,6 +163,31 @@ export function safeApiSampling(value, allowed = API_SAMPLING_FIELDS.map(({ name
   }).map(({ name }) => [name, value[name]]));
 }
 
+export const GEMINI_SAFETY_CATEGORIES = [
+  { id: "harassment", label: "Harassment" },
+  { id: "hate_speech", label: "Hate speech" },
+  { id: "sexually_explicit", label: "Sexually explicit" },
+  { id: "dangerous_content", label: "Dangerous content" },
+  { id: "jailbreak", label: "Jailbreak" },
+];
+
+export const GEMINI_SAFETY_LEVELS = [
+  { value: "off", label: "Off" },
+  { value: "block_only_high", label: "Block few" },
+  { value: "block_medium_and_above", label: "Block some" },
+  { value: "block_low_and_above", label: "Block most" },
+];
+
+// Off is the provider default, so only the stricter thresholds are kept.
+export function safeGeminiSafety(value) {
+  const result = {};
+  for (const { id } of GEMINI_SAFETY_CATEGORIES) {
+    const threshold = value?.[id];
+    if (GEMINI_SAFETY_LEVELS.some((level) => level.value === threshold && level.value !== "off")) result[id] = threshold;
+  }
+  return result;
+}
+
 export function loadApiProviderConfig(storage = globalThis.localStorage) {
   try {
     const value = JSON.parse(storage?.getItem(API_PROVIDER_STORAGE_KEY) || "null");
@@ -172,6 +197,7 @@ export function loadApiProviderConfig(storage = globalThis.localStorage) {
       base_url: typeof value.base_url === "string" ? value.base_url : "",
       model_id: typeof value.model_id === "string" ? value.model_id : "",
       gemini_reasoning_effort: ["minimal", "low", "medium", "high"].includes(value.gemini_reasoning_effort) ? value.gemini_reasoning_effort : "minimal",
+      gemini_safety_settings: safeGeminiSafety(value.gemini_safety_settings),
       custom_images: value.custom_images === true,
       sampling: safeApiSampling(value.sampling),
       custom_context_tokens: Number.isInteger(value.custom_context_tokens) ? value.custom_context_tokens : null,
@@ -191,6 +217,7 @@ export function saveApiProviderConfig(storage, config) {
     base_url: String(config.base_url || ""),
     model_id: String(config.model_id || ""),
     gemini_reasoning_effort: ["minimal", "low", "medium", "high"].includes(config.gemini_reasoning_effort) ? config.gemini_reasoning_effort : "minimal",
+    gemini_safety_settings: safeGeminiSafety(config.gemini_safety_settings),
     custom_images: config.custom_images === true,
     sampling: safeApiSampling(config.sampling),
     custom_context_tokens: Number.isInteger(config.custom_context_tokens) ? config.custom_context_tokens : null,
@@ -506,6 +533,7 @@ export function createStudioState({ sessionId, storage = globalThis.localStorage
       base_url: "",
       model_id: "",
       gemini_reasoning_effort: "minimal",
+      gemini_safety_settings: {},
       custom_images: false,
       custom_context_tokens: null,
     },

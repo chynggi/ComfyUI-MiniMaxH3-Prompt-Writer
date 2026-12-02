@@ -272,6 +272,7 @@ class ApiProviderBackendTests(unittest.TestCase):
             custom_images=kwargs.get("custom_images", True),
             custom_context_tokens=kwargs.get("custom_context_tokens", 32768),
             reasoning_effort=kwargs.get("reasoning_effort", "minimal"),
+            safety_settings=kwargs.get("safety_settings", {}),
             compatibility_profile=kwargs.get("compatibility_profile", "generic"),
         )
 
@@ -669,6 +670,35 @@ class ApiProviderBackendTests(unittest.TestCase):
         self.assertEqual(self.backend._usage_sources, ["reported"])
         self.assertEqual(self.backend._provider_request_ids, ["chat-request"])
         self.assertNotIn("secret-test-key", json.dumps(payload))
+
+    def test_gemini_sends_safety_settings_only_when_configured(self):
+        self._gemini_call()
+        self.assertNotIn("safety_settings", _FakeApiHandler.requests[-1][3])
+        self._gemini_call(safety_settings={"hate_speech": "block_low_and_above"})
+        self.assertEqual(_FakeApiHandler.requests[-1][3]["safety_settings"],
+                         [{"type": "hate_speech", "threshold": "block_low_and_above"}])
+
+    def test_gemini_probe_validates_and_exposes_safety_settings(self):
+        fake_base = self.base_url.replace("/v1", "/gemini/v1")
+        config = {
+            "preset": "gemini",
+            "credential": {"source": "session", "value": "secret-test-key"},
+            "provider_options": {
+                "reasoning_effort": "low",
+                "safety_settings": {"harassment": "block_only_high", "hate_speech": "off"},
+            },
+        }
+        with patch("backend.models.api_provider_backend.normalize_api_base_url", return_value=fake_base):
+            result = self.backend.probe(config)
+            self.assertEqual(result["connection"]["safety_settings"], {"harassment": "block_only_high"})
+            self.assertEqual(self.backend._get_connection(result["connection"]["id"]).safety_settings,
+                             {"harassment": "block_only_high"})
+            bad = {**config, "provider_options": {"safety_settings": {"harassment": "block_none"}}}
+            with self.assertRaises(ModelError) as caught:
+                self.backend.probe(bad)
+            self.assertEqual(caught.exception.code, "API_SAFETY_SETTING_INVALID")
+            other = self.backend.probe({**config, "preset": "openai", "base_url": None})
+            self.assertIsNone(other["connection"]["safety_settings"])
 
     def test_gemini_truncated_output_reports_length(self):
         result = self._gemini_call(model="truncated")

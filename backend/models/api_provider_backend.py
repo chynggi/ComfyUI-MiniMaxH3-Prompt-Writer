@@ -23,7 +23,7 @@ from ..h3_pipeline import run_h3_pipeline, validate_media_capabilities
 from ..version import VERSION
 from .contract import ModelError
 from .api_sampling import sampling_parameters, validate_sampling
-from .gemini_interactions import GEMINI_API_REVISION, InteractionStream, build_payload
+from .gemini_interactions import GEMINI_API_REVISION, InteractionStream, build_payload, normalize_safety_settings
 
 
 CONNECT_TIMEOUT_SECONDS = 10
@@ -160,6 +160,7 @@ class ApiConnection:
     custom_images: bool
     custom_context_tokens: int | None
     reasoning_effort: str = "minimal"
+    safety_settings: dict[str, str] = field(default_factory=dict)
     compatibility_profile: str = "generic"
     models: list[dict[str, Any]] = field(default_factory=list)
     connection_verified: bool = False
@@ -187,7 +188,8 @@ class _ApiChatHandler:
         del temperature, top_p, top_k, seed, max_tokens
         if self.connection.preset == "gemini":
             # Gemini uses the Interactions API; limits and sampling stay provider-managed.
-            payload = build_payload(self.model_id, messages, self.connection.reasoning_effort)
+            payload = build_payload(
+                self.model_id, messages, self.connection.reasoning_effort, self.connection.safety_settings)
             return self.backend._request_interaction_stream(self.connection, payload)
         payload: dict[str, Any] = {
             "model": self.model_id,
@@ -627,6 +629,7 @@ class ApiProviderBackend:
             raise ModelError("API_REASONING_EFFORT_INVALID", "Choose Minimal, Low, Medium, or High Gemini thinking.")
         if preset != "gemini":
             reasoning_effort = "minimal"
+        safety_settings = normalize_safety_settings(provider_options.get("safety_settings")) if preset == "gemini" else {}
         connection = ApiConnection(
             id=str(uuid4()),
             preset=preset,
@@ -635,6 +638,7 @@ class ApiProviderBackend:
             custom_images=bool(custom_capabilities.get("images")),
             custom_context_tokens=custom_context,
             reasoning_effort=reasoning_effort,
+            safety_settings=safety_settings,
         )
         requested_model = str(config.get("model_id") or "").strip()
         models = self._fetch_models(
@@ -666,6 +670,7 @@ class ApiProviderBackend:
             "credential_configured": bool(connection.api_key) or connection.preset == "custom",
             "key_hint": f"…{connection.api_key[-4:]}" if connection.api_key else None,
             "reasoning_effort": connection.reasoning_effort if connection.preset == "gemini" else None,
+            "safety_settings": dict(connection.safety_settings) if connection.preset == "gemini" else None,
             "compatibility_profile": connection.compatibility_profile,
             "externally_managed": True,
             "connection_verified": connection.connection_verified,

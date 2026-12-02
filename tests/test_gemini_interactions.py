@@ -5,6 +5,7 @@ from backend.models.gemini_interactions import (
     InteractionStream,
     build_payload,
     messages_to_interaction,
+    normalize_safety_settings,
     thinking_level_for,
 )
 
@@ -83,6 +84,48 @@ class BuildPayloadTests(unittest.TestCase):
 
     def test_system_instruction_is_omitted_without_system_messages(self):
         self.assertNotIn("system_instruction", build_payload("m", [{"role": "user", "content": "x"}], "low"))
+
+
+class SafetySettingsTests(unittest.TestCase):
+    def test_normalize_drops_off_and_keeps_documented_category_order(self):
+        self.assertEqual(
+            normalize_safety_settings({
+                "jailbreak": "block_low_and_above",
+                "hate_speech": "off",
+                "harassment": "block_only_high",
+                "dangerous_content": "block_medium_and_above",
+                "sexually_explicit": "block_low_and_above",
+            }),
+            {
+                "harassment": "block_only_high",
+                "sexually_explicit": "block_low_and_above",
+                "dangerous_content": "block_medium_and_above",
+                "jailbreak": "block_low_and_above",
+            },
+        )
+        self.assertEqual(list(normalize_safety_settings({"jailbreak": "block_only_high", "harassment": "block_only_high"})),
+                         ["harassment", "jailbreak"])
+
+    def test_normalize_treats_missing_settings_as_provider_default(self):
+        self.assertEqual(normalize_safety_settings(None), {})
+        self.assertEqual(normalize_safety_settings({}), {})
+
+    def test_normalize_rejects_unknown_categories_and_thresholds(self):
+        for invalid in ({"violence": "off"}, {"harassment": "block_none"}, {"harassment": 2},
+                        {"harassment": True}, ["harassment"], "off"):
+            with self.subTest(invalid=invalid), self.assertRaises(ModelError) as caught:
+                normalize_safety_settings(invalid)
+            self.assertEqual(caught.exception.code, "API_SAFETY_SETTING_INVALID")
+
+    def test_payload_lists_safety_settings_only_when_set(self):
+        messages = [{"role": "user", "content": "x"}]
+        payload = build_payload("m", messages, "low", {"hate_speech": "block_low_and_above", "harassment": "block_only_high"})
+        self.assertEqual(payload["safety_settings"], [
+            {"type": "harassment", "threshold": "block_only_high"},
+            {"type": "hate_speech", "threshold": "block_low_and_above"},
+        ])
+        self.assertNotIn("safety_settings", build_payload("m", messages, "low"))
+        self.assertNotIn("safety_settings", build_payload("m", messages, "low", {}))
 
 
 def _events(*, last_status="completed"):

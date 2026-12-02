@@ -216,7 +216,7 @@ function providerController(overrides = {}) {
   ], {
     studio, localStorage: {}, showToast() {}, renderInferenceSettings() {}, syncRuntimeSummary() {},
     saveUserPreferences() {}, saveApiProviderConfig() {}, saveExternalServerConfig() {},
-    apiProviderModelForSettings: () => null, disconnectApiProvider: async () => {},
+    apiProviderModelForSettings: () => null, disconnectApiProvider: async () => {}, readGeminiSafety: () => ({}),
     selectModel: (model) => { studio.selectedModel = model; studio.modelSelectionRevision++; },
     API_PROVIDER_UI: { custom: {}, openai: {} },
     getModels: async () => ({ models: [] }), getStatus: async () => ({}),

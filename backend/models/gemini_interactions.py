@@ -20,6 +20,10 @@ _SUPPORTED_THINKING_LEVELS: dict[str, tuple[str, ...]] = {
     "gemini-2.5-flash": ("low", "medium", "high"),
     "gemini-2.5-flash-lite": ("low", "medium", "high"),
 }
+# Adjustable safety filters and block thresholds (ai.google.dev/gemini-api/docs/safety-settings).
+# "off" is the provider default for Gemini 2.5+, so it is never sent.
+SAFETY_CATEGORIES = ("harassment", "hate_speech", "sexually_explicit", "dangerous_content", "jailbreak")
+SAFETY_THRESHOLDS = ("off", "block_only_high", "block_medium_and_above", "block_low_and_above")
 _DATA_URI = re.compile(r"^data:(?P<mime>[\w.+-]+/[\w.+-]+);base64,(?P<data>.+)$", re.DOTALL)
 
 
@@ -89,7 +93,30 @@ def messages_to_interaction(messages: list[dict[str, Any]]) -> tuple[str | None,
     return ("\n\n".join(system_parts) if system_parts else None), steps
 
 
-def build_payload(model_id: str, messages: list[dict[str, Any]], thinking_level: str) -> dict[str, Any]:
+def normalize_safety_settings(value: Any) -> dict[str, str]:
+    """Validate a category -> threshold mapping; drop "off" entries and order by category."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ModelError("API_SAFETY_SETTING_INVALID", "Gemini safety settings must be an object.")
+    for category, threshold in value.items():
+        if category not in SAFETY_CATEGORIES:
+            raise ModelError("API_SAFETY_SETTING_INVALID", "Unknown Gemini safety category.")
+        if not isinstance(threshold, str) or threshold not in SAFETY_THRESHOLDS:
+            raise ModelError("API_SAFETY_SETTING_INVALID", "Unknown Gemini safety threshold.")
+    return {
+        category: value[category]
+        for category in SAFETY_CATEGORIES
+        if category in value and value[category] != "off"
+    }
+
+
+def build_payload(
+    model_id: str,
+    messages: list[dict[str, Any]],
+    thinking_level: str,
+    safety_settings: dict[str, str] | None = None,
+) -> dict[str, Any]:
     system, steps = messages_to_interaction(messages)
     payload: dict[str, Any] = {"model": _bare_model_id(model_id)}
     if system is not None:
@@ -103,6 +130,11 @@ def build_payload(model_id: str, messages: list[dict[str, Any]], thinking_level:
             "thinking_summaries": "none",
         },
     })
+    if safety_settings:
+        payload["safety_settings"] = [
+            {"type": category, "threshold": safety_settings[category]}
+            for category in SAFETY_CATEGORIES if category in safety_settings
+        ]
     return payload
 
 

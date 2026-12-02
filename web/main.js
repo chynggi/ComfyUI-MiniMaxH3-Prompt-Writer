@@ -13,7 +13,10 @@ import { generateModelSummaryMarkup, settingsMarkup } from "./settings.js";
 import {
   buildGeneratePayload,
   API_SAMPLING_FIELDS,
+  GEMINI_SAFETY_CATEGORIES,
+  GEMINI_SAFETY_LEVELS,
   safeApiSampling,
+  safeGeminiSafety,
   buildLyricsRefinePayload,
   buildRefinePayload,
   audioWasAdded,
@@ -1969,6 +1972,23 @@ function apiProviderModelForSettings() {
     || null;
 }
 
+function geminiSafetyMarkup(values) {
+  const settings = safeGeminiSafety(values);
+  const last = GEMINI_SAFETY_LEVELS.length - 1;
+  const rows = GEMINI_SAFETY_CATEGORIES.map(({ id, label }) => {
+    const index = Math.max(0, GEMINI_SAFETY_LEVELS.findIndex((level) => level.value === settings[id]));
+    return `<label class="h3ps-api-safety-row"><span>${label}</span><div class="h3ps-cmp-range"><input type="range" name="safety_${id}" min="0" max="${last}" step="1" value="${index}" style="--h3ps-range:${index / last * 100}%" aria-label="${label} filter" data-safety-slider><output>${GEMINI_SAFETY_LEVELS[index].label}</output></div></label>`;
+  }).join("");
+  const custom = Object.keys(settings).length > 0;
+  return `<details class="h3ps-api-safety" ${custom ? "open" : ""}><summary>Safety settings · ${custom ? "custom" : "provider defaults"}</summary>${rows}<small>Filters are Off by default for Gemini 2.5 and later. Blocked requests fail with a provider error. Less restrictive settings may be subject to review under Google's terms; see <a href="https://ai.google.dev/gemini-api/docs/safety-settings" target="_blank" rel="noopener noreferrer">Gemini safety settings</a>.</small></details>`;
+}
+
+function readGeminiSafety(form) {
+  return safeGeminiSafety(Object.fromEntries(GEMINI_SAFETY_CATEGORIES.map(({ id }) => [
+    id, GEMINI_SAFETY_LEVELS[Number(form.elements[`safety_${id}`]?.value ?? 0)]?.value,
+  ])));
+}
+
 function apiSamplingMarkup(model, config) {
   const allowed = model?.sampling_parameters || [];
   const values = safeApiSampling(config.sampling, allowed);
@@ -2026,7 +2046,7 @@ function renderApiProviderControl() {
           <em>${connection.connection_verified ? "Connected" : "Configured"}</em>
         </div>
         <label class="h3ps-api-model-select"><span>Model</span><select data-api-model>${models.map((item) => `<option value="${escapeHtml(item.remote_model)}" ${item.remote_model === model?.remote_model ? "selected" : ""}>${escapeHtml(item.name)}${item.model_context_limit ? ` · ${Math.round(item.model_context_limit / 1024)}K` : ""}</option>`).join("")}</select></label>
-        <div class="h3ps-api-badges"><span class="${model?.capabilities?.images ? "is-ready" : ""}">${model?.capabilities?.images ? "Vision" : "Text only / unknown"}</span><span>${config.preset === "gemini" ? `Thinking ${escapeHtml(connection.reasoning_effort || "minimal")}` : "Reasoning provider managed"}</span><span>Provider managed</span></div>
+        <div class="h3ps-api-badges"><span class="${model?.capabilities?.images ? "is-ready" : ""}">${model?.capabilities?.images ? "Vision" : "Text only / unknown"}</span><span>${config.preset === "gemini" ? `Thinking ${escapeHtml(connection.reasoning_effort || "minimal")}` : "Reasoning provider managed"}</span>${Object.keys(connection.safety_settings || {}).length ? "<span>Safety custom</span>" : ""}<span>Provider managed</span></div>
         <div class="h3ps-api-actions"><span>${policyLinks}</span><button type="button" data-api-model-refresh>${icon("refresh", 13)} Refresh models</button><button type="button" data-api-disconnect>Disconnect</button></div>
         ${apiSamplingMarkup(model, config)}
         ${disclosure}
@@ -2042,6 +2062,7 @@ function renderApiProviderControl() {
       <label><span>API key ${config.preset === "custom" ? "<em>optional</em>" : ""}</span><input name="api_key" type="password" value="" placeholder="Paste key for this session" autocomplete="off" spellcheck="false" ${config.preset === "custom" ? "" : "required"}><small>The key is sent once to the local H3 backend, kept only in memory, and never saved in localStorage.</small></label>
       <label><span>Model ID <em>optional before connect</em></span><input name="model_id" type="text" value="${escapeHtml(config.model_id)}" placeholder="Choose from provider list or enter an exact ID" spellcheck="false"></label>
       ${config.preset === "gemini" ? `<label><span>Thinking level</span><select name="gemini_reasoning_effort"><option value="minimal" ${config.gemini_reasoning_effort === "minimal" ? "selected" : ""}>Minimal</option><option value="low" ${config.gemini_reasoning_effort === "low" ? "selected" : ""}>Low</option><option value="medium" ${config.gemini_reasoning_effort === "medium" ? "selected" : ""}>Medium</option><option value="high" ${config.gemini_reasoning_effort === "high" ? "selected" : ""}>High</option></select><small>Gemini manages the reasoning and output budget. Higher levels can use more tokens and take longer.</small></label>` : ""}
+      ${config.preset === "gemini" ? geminiSafetyMarkup(config.gemini_safety_settings) : ""}
       ${config.preset === "custom" ? `<div class="h3ps-api-custom-options"><label><input name="custom_images" type="checkbox" ${config.custom_images ? "checked" : ""}><span>Endpoint accepts image_url inputs</span></label><label><span>Known context <em>optional</em></span><input name="custom_context_tokens" type="number" min="4096" step="1024" value="${config.custom_context_tokens || ""}" placeholder="32768"></label></div>` : ""}
       ${studio.apiProviderError ? `<div class="h3ps-api-error"><strong>${escapeHtml(studio.apiProviderError.code || "Connection failed")}</strong><span>${escapeHtml(studio.apiProviderError.message)}</span></div>` : ""}
       ${disclosure}
@@ -2634,6 +2655,7 @@ async function connectConfiguredApiProvider(form) {
     base_url: form.elements.base_url?.value.trim() || "",
     model_id: form.elements.model_id.value.trim(),
     gemini_reasoning_effort: form.elements.gemini_reasoning_effort?.value || studio.apiProviderConfig.gemini_reasoning_effort || "minimal",
+    gemini_safety_settings: readGeminiSafety(form),
     custom_images: Boolean(form.elements.custom_images?.checked),
     custom_context_tokens: Number.isInteger(contextValue) && contextValue >= 4096 ? contextValue : null,
     sampling: form.elements.model_id.value.trim() === studio.apiProviderConfig.model_id
@@ -2656,6 +2678,7 @@ async function connectConfiguredApiProvider(form) {
       },
       provider_options: {
         reasoning_effort: config.gemini_reasoning_effort,
+        safety_settings: config.gemini_safety_settings,
       },
     });
     if (studio.apiConnectionAttempt !== attempt || (studio.modelSelectionRevision || 0) !== selectionRevision) {
@@ -2729,6 +2752,7 @@ async function chooseApiProviderPreset(preset) {
     model_id: "",
     sampling: {},
     gemini_reasoning_effort: "minimal",
+    gemini_safety_settings: {},
     custom_images: false,
     custom_context_tokens: null,
   };
@@ -3841,6 +3865,13 @@ function createStudio() {
       showToast("Model path copied", studio.modelDirectory || "ComfyUI/models/LLM/");
       return;
     }
+  });
+  root.querySelector("[data-provider-detail]").addEventListener("input", (event) => {
+    const slider = event.target.closest?.("[data-safety-slider]");
+    if (!slider) return;
+    const index = Number(slider.value);
+    slider.nextElementSibling.textContent = GEMINI_SAFETY_LEVELS[index]?.label ?? "";
+    slider.style.setProperty("--h3ps-range", `${index / (GEMINI_SAFETY_LEVELS.length - 1) * 100}%`);
   });
   root.querySelector("[data-provider-detail]").addEventListener("change", (event) => {
     const apiModel = event.target.closest("[data-api-model]");

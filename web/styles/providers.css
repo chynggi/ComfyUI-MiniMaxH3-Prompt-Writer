@@ -406,3 +406,11 @@
   box-shadow: 0 16px 48px rgba(0, 0, 0, .6);
 }
 .h3ps-runtime-menu button:hover { background: var(--h3ps-menu-hover); }
+
+.h3ps-api-safety { margin-top: 12px; padding: calc(10px * var(--h3ps-interface-scale)) calc(12px * var(--h3ps-interface-scale)); border: 1px solid var(--h3ps-border-input); border-radius: 8px; background: var(--h3ps-control); }
+.h3ps-api-safety summary { cursor: pointer; color: var(--h3ps-text); font-size: var(--h3ps-font-control-sm); }
+.h3ps-api-safety-row { display: grid; grid-template-columns: minmax(96px, .4fr) minmax(0, 1fr); align-items: center; gap: 10px; margin-top: 10px; }
+.h3ps-api-safety-row > span { color: var(--h3ps-muted); font-size: var(--h3ps-font-label); }
+.h3ps-api-safety .h3ps-cmp-range output { min-width: 78px; }
+.h3ps-api-safety > small { display: block; margin-top: 10px; color: var(--h3ps-dim); font-size: var(--h3ps-font-caption); line-height: 1.4; }
+.h3ps-api-safety > small a { color: inherit; }

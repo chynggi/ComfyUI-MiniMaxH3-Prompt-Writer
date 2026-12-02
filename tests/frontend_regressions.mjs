@@ -61,6 +61,8 @@ const {
   isTextOnlyDirectModel,
   loadCustomSystemPrompts,
   loadApiProviderConfig,
+  GEMINI_SAFETY_CATEGORIES,
+  GEMINI_SAFETY_LEVELS,
   loadExternalServerConfig,
   loadOllamaHost,
   loadOllamaModel,
@@ -495,10 +497,42 @@ test("API provider storage persists configuration but never secret values", () =
     base_url: "https://openrouter.ai/api/v1",
     model_id: "provider/model",
     gemini_reasoning_effort: "minimal",
+    gemini_safety_settings: {},
     custom_images: true,
     sampling: {},
     custom_context_tokens: 32768,
   });
+});
+
+test("Gemini safety settings persist as validated non-default thresholds", () => {
+  const storage = memoryStorage();
+  saveApiProviderConfig(storage, {
+    preset: "gemini",
+    base_url: "",
+    model_id: "",
+    gemini_safety_settings: {
+      harassment: "block_only_high",
+      hate_speech: "off",
+      jailbreak: "block_low_and_above",
+      sexually_explicit: "block_none",
+      violence: "block_only_high",
+    },
+  });
+  assert.deepEqual(loadApiProviderConfig(storage).gemini_safety_settings, {
+    harassment: "block_only_high",
+    jailbreak: "block_low_and_above",
+  });
+  assert.deepEqual(GEMINI_SAFETY_LEVELS.map((level) => level.value),
+    ["off", "block_only_high", "block_medium_and_above", "block_low_and_above"]);
+  assert.deepEqual(GEMINI_SAFETY_CATEGORIES.map((category) => category.id),
+    ["harassment", "hate_speech", "sexually_explicit", "dangerous_content", "jailbreak"]);
+});
+
+test("Gemini connection form renders one safety slider per category and sends validated settings", () => {
+  assert.match(mainSource, /GEMINI_SAFETY_CATEGORIES\.map\([\s\S]{0,700}type="range" name="safety_\$\{id\}" min="0" max="\$\{last\}" step="1"/);
+  assert.match(mainSource, /data-safety-slider/);
+  assert.match(mainSource, /provider_options: \{[\s\S]{0,200}safety_settings: config\.gemini_safety_settings/);
+  assert.match(mainSource, /gemini_safety_settings: readGeminiSafety\(form\)/);
 });
 
 test("exceptional generation notices persist until a workspace click", () => {
