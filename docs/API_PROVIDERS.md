@@ -1,17 +1,17 @@
 # API providers
 
-API providers use one OpenAI-compatible Chat Completions backend with presets for Gemini, OpenAI, OpenRouter, and Custom endpoints.
+API providers use an OpenAI-compatible Chat Completions backend for OpenAI, OpenRouter, and Custom endpoints, and Google's Interactions API for Gemini.
 
 ![API provider settings](assets/v0.3/api-providers.png)
 
 ## Choose a preset
 
-- **Gemini** uses Google's OpenAI-compatible endpoint and exposes Gemini Thinking levels.
+- **Gemini** uses Google's Interactions API (`/v1beta/interactions`) and exposes Gemini Thinking levels. Requests set `store` to `false`, so Google does not keep the conversation, and the key is sent only in the `x-goog-api-key` header.
 - **OpenAI** uses the OpenAI API preset.
 - **OpenRouter** sends requests through OpenRouter to an upstream model provider.
 - **Custom** accepts a generic OpenAI-compatible URL, including local LM Studio.
 
-Gemini was validated live. The shared Custom transport was validated live with LM Studio. OpenAI and OpenRouter contract tests cover request serialization, model listing, streaming, cancellation, errors, and secret handling, but no credentialed live smoke was run for those two services.
+The Gemini Interactions transport has automated contract coverage and is pending live validation; the earlier OpenAI-compatible Gemini transport was validated live. The shared Custom transport was validated live with LM Studio. OpenAI and OpenRouter contract tests cover request serialization, model listing, streaming, cancellation, errors, and secret handling, but no credentialed live smoke was run for those two services.
 
 The API provider path is not tied to Gemma 4. You can choose another multimodal model when the provider accepts image inputs in a format Writer supports. A successful connection shows that Writer can reach the model, but it does not guarantee a good H3 prompt.
 
@@ -34,7 +34,7 @@ Gemini supports these Writer levels:
 - Medium
 - High
 
-Gemini manages its reasoning and output budget. Higher levels can consume more tokens and take longer. The general Thinking switch on Generate is hidden for API providers so it does not conflict with the provider-specific setting.
+Gemini manages its reasoning and output budget. If the selected model does not support a level, Writer sends the nearest supported level. Higher levels can consume more tokens and take longer. The general Thinking switch on Generate is hidden for API providers so it does not conflict with the provider-specific setting.
 
 ## Custom and LM Studio
 

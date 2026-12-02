@@ -9,7 +9,9 @@ the adapter owns CUDA offload.
 cancellation, and unloading. `external_server_backend.py` independently owns
 the specialized local llama.cpp HTTP/SSE connection. `ollama_backend.py` owns
 the native Ollama contract. `api_provider_backend.py` owns one generic Chat
-Completions transport with OpenAI, Gemini, OpenRouter, and Custom presets.
+Completions transport for the OpenAI, OpenRouter, and Custom presets and the
+Gemini Interactions transport; `gemini_interactions.py` holds its request
+building and stream parsing.
 
 Qwen preflight reuses a lightweight tokenizer handle implemented by
 `vocab_tokenizer.py`. It opens the GGUF with `vocab_only=True` and

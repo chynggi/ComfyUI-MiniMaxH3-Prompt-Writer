@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Switched the Gemini preset to Google's Interactions API with server-side storage disabled and the native model list.
+
 ## 0.4.9 - 2026-11-28
 
 - Added H3 Image for text-to-image and image edit prompts.
