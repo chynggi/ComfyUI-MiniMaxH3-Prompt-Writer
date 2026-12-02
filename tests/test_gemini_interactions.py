@@ -2,6 +2,7 @@ import unittest
 
 from backend.models.contract import ModelError
 from backend.models.gemini_interactions import (
+    InteractionStream,
     build_payload,
     messages_to_interaction,
     thinking_level_for,
@@ -76,6 +77,73 @@ class BuildPayloadTests(unittest.TestCase):
 
     def test_system_instruction_is_omitted_without_system_messages(self):
         self.assertNotIn("system_instruction", build_payload("m", [{"role": "user", "content": "x"}], "low"))
+
+
+def _events(*, last_status="completed"):
+    return [
+        {"event_type": "interaction.created", "interaction": {"id": "i1", "status": "in_progress"}},
+        {"event_type": "step.start", "index": 0, "step": {"type": "thought", "signature": "s", "summary": []}},
+        {"event_type": "step.delta", "index": 0, "delta": {"type": "thought_signature", "signature": "zzz"}},
+        {"event_type": "step.stop", "index": 0},
+        {"event_type": "step.start", "index": 1,
+         "step": {"type": "model_output", "content": [{"type": "text", "text": "Once upon"}]}},
+        {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": " a time"}},
+        {"event_type": "step.stop", "index": 1},
+        {"event_type": "interaction.completed", "interaction": {"id": "i1", "status": last_status, "usage": {
+            "total_input_tokens": 10, "total_output_tokens": 5, "total_thought_tokens": 3, "total_tokens": 18}}},
+    ]
+
+
+class InteractionStreamTests(unittest.TestCase):
+    @staticmethod
+    def _run(events):
+        stream = InteractionStream()
+        for event in events:
+            stream.feed(event)
+        return stream
+
+    def test_text_in_step_start_and_delta_is_concatenated_and_thoughts_ignored(self):
+        stream = self._run(_events())
+        self.assertEqual(stream.text, "Once upon a time")
+        self.assertTrue(stream.terminal)
+        result = stream.result()
+        self.assertEqual(result["choices"][0], {"message": {"content": "Once upon a time"}, "finish_reason": "stop"})
+        self.assertEqual(result["usage"], {"prompt_tokens": 10, "completion_tokens": 8})
+
+    def test_incomplete_maps_to_length(self):
+        stream = self._run(_events(last_status="incomplete"))
+        self.assertEqual(stream.result()["choices"][0]["finish_reason"], "length")
+
+    def test_failed_and_continuation_statuses_raise(self):
+        for status, code in (
+            ("failed", "API_STREAM_INTERRUPTED"),
+            ("cancelled", "API_STREAM_INTERRUPTED"),
+            ("requires_continuation", "API_CONTINUATION_UNSUPPORTED"),
+            ("requires_action", "API_CONTINUATION_UNSUPPORTED"),
+        ):
+            with self.subTest(status=status), self.assertRaises(ModelError) as caught:
+                self._run(_events(last_status=status)).result()
+            self.assertEqual(caught.exception.code, code)
+
+    def test_error_event_raises_with_partial_flag(self):
+        stream = InteractionStream()
+        stream.feed(_events()[4])
+        with self.assertRaises(ModelError) as caught:
+            stream.feed({"event_type": "error", "error": {"code": "x", "message": "upstream stopped"}})
+        self.assertEqual(caught.exception.code, "API_STREAM_INTERRUPTED")
+        self.assertTrue(caught.exception.details["partial_output"])
+
+    def test_missing_completed_event_is_not_terminal(self):
+        self.assertFalse(self._run(_events()[:-1]).terminal)
+
+    def test_thought_only_stream_yields_empty_text(self):
+        events = [event for event in _events() if event.get("index") != 1]
+        self.assertEqual(self._run(events).text, "")
+
+    def test_usage_is_omitted_when_the_provider_reports_none(self):
+        events = _events()
+        events[-1] = {"event_type": "interaction.completed", "interaction": {"id": "i1", "status": "completed"}}
+        self.assertNotIn("usage", self._run(events).result())
 
 
 if __name__ == "__main__":

@@ -94,3 +94,69 @@ def build_payload(model_id: str, messages: list[dict[str, Any]], thinking_level:
         },
     })
     return payload
+
+
+class InteractionStream:
+    """Accumulates Interactions SSE events into one chat-completion shaped result."""
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+        self._status: str | None = None
+        self._usage: dict[str, Any] | None = None
+        self.terminal = False
+
+    @property
+    def text(self) -> str:
+        return "".join(self._parts)
+
+    def feed(self, data: dict[str, Any]) -> None:
+        kind = data.get("event_type")
+        if kind == "step.start":
+            step = data.get("step")
+            if isinstance(step, dict) and step.get("type") == "model_output":
+                for part in step.get("content") or []:
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        self._parts.append(part["text"])
+        elif kind == "step.delta":
+            delta = data.get("delta")
+            if isinstance(delta, dict) and delta.get("type") == "text" and isinstance(delta.get("text"), str):
+                self._parts.append(delta["text"])
+        elif kind == "interaction.completed":
+            interaction = data.get("interaction")
+            interaction = interaction if isinstance(interaction, dict) else {}
+            self._status = interaction.get("status")
+            usage = interaction.get("usage")
+            self._usage = usage if isinstance(usage, dict) else None
+            self.terminal = True
+        elif kind == "error":
+            error = data.get("error")
+            message = str(error.get("message") if isinstance(error, dict) else "") or "The provider stream failed."
+            raise ModelError("API_STREAM_INTERRUPTED", message, {"partial_output": bool(self._parts)})
+
+    def result(self) -> dict[str, Any]:
+        status = self._status or "completed"
+        if status in {"failed", "cancelled"}:
+            raise ModelError(
+                "API_STREAM_INTERRUPTED",
+                f"The provider ended the generation with status {status}.",
+                {"partial_output": bool(self._parts)},
+            )
+        if status in {"requires_action", "requires_continuation"}:
+            raise ModelError(
+                "API_CONTINUATION_UNSUPPORTED",
+                "The provider asked for a follow-up request, which Writer does not support yet.",
+                {"status": status},
+            )
+        result: dict[str, Any] = {
+            "choices": [{
+                "message": {"content": self.text},
+                "finish_reason": "length" if status == "incomplete" else "stop",
+            }],
+        }
+        if self._usage is not None:
+            result["usage"] = {
+                "prompt_tokens": int(self._usage.get("total_input_tokens") or 0),
+                "completion_tokens": int(self._usage.get("total_output_tokens") or 0)
+                + int(self._usage.get("total_thought_tokens") or 0),
+            }
+        return result
